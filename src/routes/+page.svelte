@@ -49,16 +49,32 @@
     shown = PAGE;
   });
 
-  onMount(async () => {
-    await loadDrives();
-    root ||= drives[0]?.path ?? "";
+  onMount(() => {
+    loadDrives();
+    const refresh = () => document.hidden || loadDrives();
+    const timer = setInterval(refresh, 3000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
   });
 
+  let loadingDrives = false;
+
   async function loadDrives() {
+    if (loadingDrives) return;
+    loadingDrives = true;
     try {
       drives = await invoke<Drive[]>("list_drives");
+      // The selected drive may have been unplugged.
+      if (!scanning && root !== folder && !drives.some((d) => d.path === root)) root = "";
+      root ||= drives[0]?.path ?? "";
     } catch (e) {
-      error = `Daftar drive tidak bisa dibaca: ${e}`;
+      // Keep the last known numbers; the next refresh tries again.
+      if (!drives.length) error = `Daftar drive tidak bisa dibaca: ${e}`;
+    } finally {
+      loadingDrives = false;
     }
   }
 
