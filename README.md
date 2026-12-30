@@ -1,36 +1,36 @@
 # Detection Big File
 
-Aplikasi Windows untuk mencari file terbesar di laptop, lalu membuka lokasinya atau memindahkannya ke Recycle Bin.
+A Windows app that finds the largest files on your laptop, then lets you open their location or move them to the Recycle Bin.
 
-Dibuat dengan Tauri 2, Rust, Svelte, dan TypeScript.
+Built with Tauri 2, Rust, Svelte, and TypeScript.
 
-## Menjalankan
+## Run
 
 ```powershell
 npm install
 npm run tauri dev
 ```
 
-## Membuat installer
+## Build the installer
 
 ```powershell
 npm run tauri build
 ```
 
-Hasilnya ada di `src-tauri/target/release/bundle/nsis/`.
+The output is in `src-tauri/target/release/bundle/nsis/`.
 
-## Tes
+## Test
 
 ```powershell
 npm run check
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-## Perilaku
+## Behavior
 
-- Hanya file 10 MB ke atas yang ditampilkan, maksimal 5.000 file terbesar.
-- File milik Windows dan program terpasang tidak bisa dihapus dari aplikasi.
-- File yang tidak muat di Recycle Bin ditolak, karena Windows akan menghapusnya permanen.
-- File OneDrive yang hanya ada di cloud dilewati, karena tidak memakai ruang disk.
+- Only files of 10 MB and above are listed, up to the 5,000 largest.
+- Files that belong to Windows or installed programs cannot be deleted from the app.
+- Files that do not fit in the Recycle Bin are refused, because Windows would delete them permanently.
+- OneDrive files that exist only in the cloud are skipped, because they take up no disk space.
 
-`search-file.cjs` adalah script awal: `node search-file.cjs "E:\folder"`.
+`search-file.cjs` is the original script: `node search-file.cjs "E:\folder"`.
