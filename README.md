@@ -1,4 +1,4 @@
-# Detection Big File
+# Detection Big File (DBF)
 
 A Windows app that finds the largest files on your laptop, then lets you open their location or move them to the Recycle Bin.
 

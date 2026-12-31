@@ -14,7 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 #[derive(Default)]
 struct AppState {
     cancel: Mutex<Arc<AtomicBool>>,
-    /// Paths from the latest scan. Only these can be opened or deleted from the UI.
+    /// Paths from every scan since the app started. Only these can be opened or deleted from the UI.
     listed: Mutex<HashSet<String>>,
 }
 
@@ -69,7 +69,7 @@ async fn start_scan(
     .await
     .map_err(|e| e.to_string())??;
 
-    *state.listed.lock().unwrap() = result.files.iter().map(|f| f.path.clone()).collect();
+    state.listed.lock().unwrap().extend(result.files.iter().map(|f| f.path.clone()));
     Ok(result)
 }
 
@@ -137,7 +137,7 @@ fn ensure_listed(path: &str, state: &AppState) -> Result<(), String> {
     if state.listed.lock().unwrap().contains(path) {
         Ok(())
     } else {
-        Err("File ini tidak ada di hasil scan terakhir.".into())
+        Err("File ini tidak ada di hasil scan.".into())
     }
 }
 
