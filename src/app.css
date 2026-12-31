@@ -22,6 +22,6 @@
 body { margin: 0; }
 h1, h2, p { margin: 0; }
 button, input, select { font: inherit; color: inherit; }
-button, select, input[type="radio"], label:has(input[type="radio"]) { cursor: pointer; }
+button, select, input[type="checkbox"], label:has(input[type="checkbox"]) { cursor: pointer; }
 :disabled { cursor: not-allowed; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

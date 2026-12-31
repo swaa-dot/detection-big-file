@@ -12,13 +12,17 @@
   const SIZES = [10, 50, 100, 500, 1024];
 
   let drives = $state<Drive[]>([]);
-  let root = $state("");
-  let folder = $state("");
+  let refreshing = $state(false);
+  let folders = $state<string[]>([]);
+  // Holds only drives or only folders, never both.
+  let selected = $state<string[]>([]);
   let scanning = $state(false);
   let cancelling = $state(false);
   let progress = $state<Progress>({ files: 0, bytes: 0, unreadable: 0 });
-  let result = $state.raw<ScanResult | null>(null);
-  let scannedRoot = $state("");
+  // Finished scans by location, so switching back does not scan again.
+  let results = $state.raw<Record<string, ScanResult>>({});
+  let queue = $state<string[]>([]);
+  let scanningRoot = $state("");
   let error = $state("");
   let notice = $state("");
 
@@ -31,6 +35,34 @@
   let target = $state<FoundFile | null>(null);
   let deleting = $state(false);
   let deleteError = $state("");
+
+  const scanned = $derived(selected.filter((p) => results[p]));
+  const unscanned = $derived(selected.filter((p) => !results[p]));
+  const pending = $derived(selected.filter((p) => !results[p] || results[p].cancelled));
+  const result = $derived(scanned.length ? merge(scanned) : null);
+
+  function merge(roots: string[]): ScanResult {
+    if (roots.length === 1) return results[roots[0]];
+    // A folder inside another selected folder must not be counted twice.
+    const outer = roots
+      .filter((p) => !roots.some((o) => o !== p && p.startsWith(`${o}\\`)))
+      .map((p) => results[p]);
+    const all = roots.map((p) => results[p]);
+    const files = new Map(all.flatMap((r) => r.files).map((f) => [f.path, f]));
+    const sum = (pick: (r: ScanResult) => number) => outer.reduce((n, r) => n + pick(r), 0);
+    return {
+      files: [...files.values()].sort((a, b) => b.size - a.size),
+      truncated: all.some((r) => r.truncated),
+      cancelled: all.some((r) => r.cancelled),
+      totals: {
+        files: sum((r) => r.totals.files),
+        bytes: sum((r) => r.totals.bytes),
+        unreadable: sum((r) => r.totals.unreadable),
+      },
+      cloud_only: sum((r) => r.cloud_only),
+      elapsed_ms: all.reduce((n, r) => n + r.elapsed_ms, 0),
+    };
+  }
 
   const matches = $derived.by(() => {
     const q = query.trim().toLowerCase();
@@ -50,8 +82,8 @@
   });
 
   onMount(() => {
-    loadDrives();
-    const refresh = () => document.hidden || loadDrives();
+    autoRefresh();
+    const refresh = () => document.hidden || autoRefresh();
     const timer = setInterval(refresh, 3000);
     window.addEventListener("focus", refresh);
     return () => {
@@ -60,28 +92,74 @@
     };
   });
 
-  let loadingDrives = false;
+  let pendingDrives: Promise<void> | null = null;
 
-  async function loadDrives() {
-    if (loadingDrives) return;
-    loadingDrives = true;
+  // A manual refresh during an automatic one waits for the same read.
+  function loadDrives() {
+    return (pendingDrives ??= readDrives().finally(() => (pendingDrives = null)));
+  }
+
+  async function readDrives() {
+    const before = drives;
+    drives = await invoke<Drive[]>("list_drives");
+    if (!before.length && !selected.length && drives.length) selected = [drives[0].path];
+    // Another disk may come back under the same letter, so its old result goes too.
+    for (const { path } of before) if (!isDrive(path)) forget(path);
+  }
+
+  const isDrive = (path: string) => drives.some((d) => d.path === path);
+
+  function forget(path: string) {
+    selected = selected.filter((p) => p !== path);
+    const { [path]: _, ...rest } = results;
+    results = rest;
+  }
+
+  function select(paths: string[]) {
+    const kept = selected.filter((p) => isDrive(p) === isDrive(paths[0]));
+    selected = [...new Set([...kept, ...paths])];
+  }
+
+  function toggle(path: string) {
+    if (selected.includes(path)) selected = selected.filter((p) => p !== path);
+    else select([path]);
+  }
+
+  function removeFolder(path: string) {
+    folders = folders.filter((p) => p !== path);
+    forget(path);
+  }
+
+  async function autoRefresh() {
     try {
-      drives = await invoke<Drive[]>("list_drives");
-      // The selected drive may have been unplugged.
-      if (!scanning && root !== folder && !drives.some((d) => d.path === root)) root = "";
-      root ||= drives[0]?.path ?? "";
+      await loadDrives();
     } catch (e) {
       // Keep the last known numbers; the next refresh tries again.
       if (!drives.length) error = `Daftar drive tidak bisa dibaca: ${e}`;
-    } finally {
-      loadingDrives = false;
     }
   }
 
-  async function chooseFolder() {
+  async function refreshDrives() {
+    error = notice = "";
+    refreshing = true;
     try {
-      const picked = await open({ directory: true, title: "Pilih folder untuk dipindai" });
-      if (picked) root = folder = picked;
+      await loadDrives();
+      notice = `Info drive diperbarui pukul ${new Date().toLocaleTimeString("id-ID")}.`;
+    } catch (e) {
+      error = `Info drive tidak bisa diperbarui: ${e}`;
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  async function addFolders() {
+    try {
+      const picked = await open({ directory: true, multiple: true, title: "Pilih folder untuk dipindai" });
+      if (!picked?.length) return;
+      // The picker also allows a whole drive, which already has its own card.
+      const added = picked.filter((p) => !isDrive(p));
+      folders = [...new Set([...folders, ...added])];
+      select(added.length ? added : picked);
     } catch (e) {
       error = `Pemilih folder tidak bisa dibuka: ${e}`;
     }
@@ -89,19 +167,28 @@
 
   async function scan() {
     error = notice = "";
-    result = null;
-    progress = { files: 0, bytes: 0, unreadable: 0 };
+    queue = pending.length ? pending : selected;
     scanning = true;
-    scannedRoot = root;
-    const onProgress = new Channel<Progress>();
-    onProgress.onmessage = (p) => (progress = p);
-    try {
-      result = await invoke<ScanResult>("start_scan", { root, onProgress });
-    } catch (e) {
-      error = String(e);
-    } finally {
-      scanning = cancelling = false;
+    const errors: string[] = [];
+    for (const root of queue) {
+      if (cancelling) break;
+      scanningRoot = root;
+      progress = { files: 0, bytes: 0, unreadable: 0 };
+      const onProgress = new Channel<Progress>();
+      onProgress.onmessage = (p) => (progress = p);
+      try {
+        const found = await invoke<ScanResult>("start_scan", { root, onProgress });
+        if (found.cancelled && results[root] && !results[root].cancelled) {
+          notice = "Scan ulang dihentikan. Hasil sebelumnya tetap ditampilkan.";
+        } else {
+          results = { ...results, [root]: found };
+        }
+      } catch (e) {
+        errors.push(`${root}: ${e}`);
+      }
     }
+    error = errors.join(" ");
+    scanning = cancelling = false;
   }
 
   function cancel() {
@@ -125,13 +212,18 @@
   }
 
   async function confirmDelete() {
-    if (!target || !result) return;
+    if (!target) return;
     const { path, size } = target;
     deleting = true;
     deleteError = "";
     try {
       await invoke("trash_file", { path });
-      result = { ...result, files: result.files.filter((f) => f.path !== path) };
+      results = Object.fromEntries(
+        Object.entries(results).map(([root, r]) => [
+          root,
+          { ...r, files: r.files.filter((f) => f.path !== path) },
+        ]),
+      );
       notice = `${nameOf(path)} (${formatSize(size)}) dipindahkan ke Recycle Bin. Ruang disk baru bertambah setelah Recycle Bin dikosongkan.`;
       dialog.close();
     } catch (e) {
@@ -150,11 +242,11 @@
 <header>
   <h1>Detection Big File</h1>
   <fieldset disabled={scanning}>
-    <legend>Lokasi yang dipindai</legend>
+    <legend>Pilih satu atau beberapa drive, atau beberapa folder. Drive dan folder tidak bisa dicampur.</legend>
     <div class="places">
       {#each drives as d (d.path)}
         <label class="place">
-          <input type="radio" name="root" value={d.path} bind:group={root} />
+          <input type="checkbox" checked={selected.includes(d.path)} onchange={() => toggle(d.path)} />
           <span class="place-name">Drive {d.path.slice(0, 2)}</span>
           <span class="muted">{formatSize(d.free)} kosong dari {formatSize(d.total)}</span>
           <span class="bar" aria-hidden="true">
@@ -162,13 +254,16 @@
           </span>
         </label>
       {/each}
-      {#if folder}
-        <label class="place">
-          <input type="radio" name="root" value={folder} bind:group={root} />
-          <span class="place-name">Folder pilihan</span>
-          <span class="muted path" title={folder}>{folder}</span>
-        </label>
-      {/if}
+      {#each folders as path (path)}
+        <div class="folder">
+          <label class="place">
+            <input type="checkbox" checked={selected.includes(path)} onchange={() => toggle(path)} />
+            <span class="place-name path">{nameOf(path)}</span>
+            <span class="muted path" title={path}>{path}</span>
+          </label>
+          <button class="remove" onclick={() => removeFolder(path)} title="Hilangkan dari daftar" aria-label="Hilangkan {path} dari daftar">&times;</button>
+        </div>
+      {/each}
     </div>
   </fieldset>
   <div class="actions">
@@ -177,9 +272,14 @@
         {cancelling ? "Menghentikan..." : "Hentikan scan"}
       </button>
     {:else}
-      <button class="primary" onclick={scan} disabled={!root}>Cari file besar</button>
+      <button class="primary" onclick={scan} disabled={!selected.length}>
+        {selected.length && !pending.length ? "Scan ulang" : "Cari file besar"}
+      </button>
     {/if}
-    <button onclick={chooseFolder} disabled={scanning}>Pilih folder lain</button>
+    <button onclick={addFolders} disabled={scanning}>Tambah folder</button>
+    <button onclick={refreshDrives} disabled={refreshing}>
+      {refreshing ? "Memperbarui..." : "Refresh"}
+    </button>
   </div>
 </header>
 
@@ -191,7 +291,8 @@
 
   {#if scanning}
     <section class="state">
-      <h2>Memindai {scannedRoot}</h2>
+      <h2>Memindai {scanningRoot}</h2>
+      {#if queue.length > 1}<p class="muted">Lokasi {queue.indexOf(scanningRoot) + 1} dari {queue.length}</p>{/if}
       <p class="total">{formatSize(progress.bytes)}</p>
       <p class="muted">{formatCount(progress.files)} file sudah diperiksa</p>
     </section>
@@ -200,13 +301,14 @@
       <div class="summary">
         <h2 id="results">{formatCount(matches.length)} file besar, total {formatSize(matchedBytes)}</h2>
         <p class="muted">
-          {scannedRoot}: {formatCount(result.totals.files)} file diperiksa dalam
+          {scanned.join(", ")}: {formatCount(result.totals.files)} file diperiksa dalam
           {(result.elapsed_ms / 1000).toLocaleString("id-ID", { maximumFractionDigits: 1 })} detik.
           {#if result.cancelled}Scan dihentikan, jadi hasilnya belum lengkap.{/if}
           {#if result.totals.unreadable}{formatCount(result.totals.unreadable)} lokasi tidak bisa dibaca karena izin atau terkunci.{/if}
           {#if result.cloud_only}{formatCount(result.cloud_only)} file yang hanya ada di cloud dilewati.{/if}
-          {#if result.truncated}Hanya {formatCount(result.files.length)} file terbesar yang disimpan.{/if}
+          {#if result.truncated}Hanya {formatCount(5000)} file terbesar per lokasi yang disimpan.{/if}
         </p>
+        {#if unscanned.length}<p>Belum dipindai: {unscanned.join(", ")}. Tekan "Cari file besar" untuk menambahkannya.</p>{/if}
       </div>
 
       {#if result.files.length === 0}
@@ -310,6 +412,9 @@
   .place:has(:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
   .place:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
   .place:has(:disabled) { cursor: not-allowed; opacity: 0.7; }
+  .folder { position: relative; width: 250px; max-width: 100%; }
+  .folder .place { width: 100%; padding-right: 52px; }
+  .remove { position: absolute; top: 50%; right: 8px; width: 36px; padding: 0; translate: 0 -50%; border-color: transparent; font-size: 18px; }
   .place input { accent-color: var(--accent); margin: 0; align-self: center; }
   .place-name { font-weight: 600; }
   .place .muted, .place .bar { grid-column: 1 / -1; }
@@ -355,7 +460,9 @@
 
   @media (max-width: 720px) {
     header, main { padding-inline: 16px; }
-    .place { width: 100%; }
+    .place, .folder { width: 100%; }
+    .folder .place { padding-right: 60px; }
+    .remove { width: 44px; }
     button, select, input[type="search"] { min-height: 44px; }
     li { grid-template-columns: 90px minmax(0, 1fr); gap: 8px 14px; }
     .date { display: none; }
